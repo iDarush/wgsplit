@@ -28,6 +28,8 @@ cannot poison answers used for routing decisions.
 - `scripts/verify-render-local.sh` - verifies template rendering without root.
 - `systemd/*.service`, `systemd/*.timer` - optional boot and daily GeoIP update.
 - `docs/pitfalls.md` - non-obvious implementation notes and troubleshooting hints.
+- `dashboard/` - optional basic-auth web dashboard for per-client WireGuard
+  traffic and reconnect history on the RU server.
 
 ## Install on the VPS
 
