@@ -19,7 +19,8 @@ cannot poison answers used for routing decisions.
 - `scripts/install.sh` - copies files to `/opt/splitvpn` and `/etc/splitvpn`.
 - `scripts/install-packages-ubuntu.sh` - installs Ubuntu package dependencies.
 - `scripts/ensure-wireguard-configs.sh` - creates missing `wg0.conf`/`wg1.conf` from env.
-- `scripts/apply.sh` - renders configs, applies routes, rules, nftables, dnsmasq.
+- `scripts/apply.sh` - renders configs, applies CAKE, routes, rules, nftables, dnsmasq.
+- `scripts/cake.sh` - manages the shared client download queue on `WG_IN_IF`.
 - `scripts/update-ru-geoip.sh` - downloads RU IPv4 CIDRs and loads the nft set.
 - `scripts/update-manual-rules.sh` - loads manual force-RU and force-FI IP/CIDR overrides.
 - `scripts/check-domain-egress.sh` - explains the expected egress path for a domain.
@@ -41,15 +42,57 @@ sudo bash scripts/install-packages-ubuntu.sh
 sudo bash scripts/install.sh
 sudo nano /etc/splitvpn/splitvpn.env
 sudo bash /opt/splitvpn/scripts/ensure-wireguard-configs.sh
-sudo systemctl enable --now wg-quick@wg0.service wg-quick@wg1.service
-sudo bash /opt/splitvpn/scripts/apply.sh
+sudo systemctl enable --now wg-quick@wg0.service wg-quick@wg1.service splitvpn.service
 sudo bash /opt/splitvpn/scripts/update-ru-geoip.sh
+sudo systemctl enable --now splitvpn-geoip.timer
+sudo /opt/splitvpn/scripts/status.sh
 ```
 
 `ensure-wireguard-configs.sh` never overwrites existing WireGuard configs. If
 `wg1.conf` is missing and `WG1_PRIVATE_KEY` is empty, it generates a new server
 private key locally and prints the public key. `wg0.conf` is generated only when
 the FI peer data and RU private key are present in `/etc/splitvpn/splitvpn.env`.
+
+The installer orders `wg1` after `wg0`. Enabling `splitvpn.service` applies
+routing, masquerading and CAKE after both interfaces start and reapplies them
+when systemd restarts `wg-quick@wg1.service`. The timer refreshes GeoIP nightly
+at 04:20 local time with up to 30 minutes of randomized delay.
+
+## CAKE download shaping
+
+New installations set `CAKE_DOWN_MBIT=45` in `/etc/splitvpn/splitvpn.env`.
+This is the total download budget in Mbit/s for all clients on `WG_IN_IF`
+(`wg1` by default), including traffic from both RU and FI. CAKE uses
+`besteffort dual-dsthost` to share capacity by destination IP and then by
+flow. Uploads are unaffected. Choose a positive integer below the sustained
+link speed. Set it to `0` to disable shaping and remove the managed queue.
+
+`iproute2` provides `tc`. The running kernel must support `sch_cake` for
+shaping. If unavailable, install the matching kernel modules or set the
+limit to zero before starting SplitVPN. A CAKE setup error stops `apply.sh`
+before it replaces routing and NAT rules.
+
+For an upgrade, rerun `sudo bash scripts/install.sh` and add
+`CAKE_DOWN_MBIT=45` to the existing env file. Without this setting the
+installer preserves the previous queue behavior.
+
+SplitVPN manages only the root CAKE queue with handle `45:`. If a temporary
+manual CAKE queue is still running, first inspect it with
+`sudo tc -s qdisc show dev wg1`. Remove it with `sudo tc qdisc del dev wg1 root`
+only after confirming it is the temporary test queue, before enabling the
+service. Other custom root queues must be resolved manually.
+
+On upgrade, run `sudo systemctl enable --now splitvpn.service` again to
+refresh the systemd links. If the service was already active or you later
+edit the rate, apply just the queue and verify the result:
+
+```bash
+sudo /opt/splitvpn/scripts/cake.sh apply
+sudo tc -s qdisc show dev wg1
+```
+
+With the defaults, look for `cake 45:`, `bandwidth 45Mbit`, `besteffort`
+and `dual-dsthost`. Stopping SplitVPN removes its managed queue.
 
 ## Manual overrides
 
@@ -101,24 +144,6 @@ From Windows, use the optional helper in `examples/check-domain-egress.ps1`:
 
 The checker shows resolved IPv4 addresses, the matching rule reason, expected
 egress path, and the route selected by policy routing.
-
-Optional systemd enablement:
-
-```bash
-sudo systemctl enable --now splitvpn.service
-sudo systemctl enable --now splitvpn-geoip.timer
-```
-
-For the current two-hop layout, also enable WireGuard at boot:
-
-```bash
-sudo systemctl enable --now wg-quick@wg0.service
-sudo systemctl enable --now wg-quick@wg1.service
-```
-
-`wg1` is ordered after `wg0`, and `splitvpn.service` is ordered after both.
-The GeoIP timer runs nightly at 04:20 local server time, with up to 30 minutes
-of randomized delay.
 
 ## Important assumptions
 

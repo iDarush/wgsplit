@@ -66,6 +66,8 @@ if [[ -z "${WAN_GATEWAY:-}" ]]; then
   exit 1
 fi
 
+"${BASE_DIR}/scripts/cake.sh" apply
+
 for table_spec in "inet splitvpn" "ip splitvpn_nat" "ip splitvpn_dns"; do
   if nft list table $table_spec >/dev/null 2>&1; then
     nft delete table $table_spec

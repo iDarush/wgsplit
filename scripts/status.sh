@@ -11,6 +11,9 @@ fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
+echo "== download queue: $WG_IN_IF =="
+tc -s qdisc show dev "$WG_IN_IF" || true
+echo
 echo "== ip rules =="
 ip -4 rule show | grep -E "fwmark (${RU_MARK}|${WG_MARK})|${RU_TABLE_NAME}|${WG_TABLE_NAME}" || true
 

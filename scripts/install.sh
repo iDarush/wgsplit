@@ -39,10 +39,14 @@ done
 
 if [[ -d /etc/systemd/system ]]; then
   install -m 0644 "$SRC_DIR"/systemd/*.service "$SRC_DIR"/systemd/*.timer /etc/systemd/system/
+  install -Dm 0644 "$SRC_DIR/systemd/wg-quick@wg1.service.d/10-after-wg0.conf" \
+    /etc/systemd/system/wg-quick@wg1.service.d/10-after-wg0.conf
   systemctl daemon-reload
 fi
 
 echo "Installed to $OPT_DIR"
 echo "Edit $ETC_DIR/splitvpn.env, then run:"
-echo "  sudo $OPT_DIR/scripts/apply.sh"
+echo "  sudo $OPT_DIR/scripts/ensure-wireguard-configs.sh"
+echo "  sudo systemctl enable --now wg-quick@wg0.service wg-quick@wg1.service splitvpn.service"
 echo "  sudo $OPT_DIR/scripts/update-ru-geoip.sh"
+echo "  sudo systemctl enable --now splitvpn-geoip.timer"

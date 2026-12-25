@@ -51,4 +51,5 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl restart dnsmasq 2>/dev/null || true
 fi
 
+"$(dirname "${BASH_SOURCE[0]}")/cake.sh" remove
 echo "splitvpn runtime rules removed."
