@@ -74,10 +74,12 @@ type ClientSummary struct {
 	UptimePercent       float64 `json:"uptime_percent"`
 	Reconnects          int     `json:"reconnects"`
 	LastSeenAt          int64   `json:"last_seen_at"`
+	ObservedSeconds     int64   `json:"observed_seconds"`
 }
 
 type APIState struct {
 	GeneratedAt      int64           `json:"generated_at"`
+	SampledAt        int64           `json:"sampled_at"`
 	Title            string          `json:"title"`
 	Interface        string          `json:"interface"`
 	Window           string          `json:"window"`
@@ -122,7 +124,8 @@ func main() {
 		log.Fatal("set BASIC_AUTH_USER and BASIC_AUTH_PASSWORD in the dashboard env file")
 	}
 
-	store, err := openStore(cfg.DataFile, cfg.Retention)
+	// Keep a boundary reading even when sampling shifts after a restart.
+	store, err := openStore(cfg.DataFile, cfg.Retention+2*cfg.SampleInterval)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -334,12 +337,20 @@ func (s *Store) Append(sample Sample) error {
 	return nil
 }
 
-func (s *Store) SnapshotSince(cutoff int64) []Sample {
+func (s *Store) SnapshotWindow(seconds int64) []Sample {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if len(s.samples) == 0 {
+		return nil
+	}
+	// Anchor both ends to measurements, independent of the UI polling time.
+	cutoff := s.samples[len(s.samples)-1].Timestamp - seconds
 	idx := sort.Search(len(s.samples), func(i int) bool {
 		return s.samples[i].Timestamp >= cutoff
 	})
+	if idx > 0 && s.samples[idx].Timestamp > cutoff {
+		idx-- // Only used to estimate traffic at the left boundary.
+	}
 	out := make([]Sample, len(s.samples[idx:]))
 	copy(out, s.samples[idx:])
 	return out
@@ -407,7 +418,7 @@ func runCompactor(ctx context.Context, cfg Config, store *Store) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := store.Compact(cfg.Retention); err != nil {
+			if err := store.Compact(cfg.Retention + 2*cfg.SampleInterval); err != nil {
 				log.Printf("compact failed: %v", err)
 			}
 		}
@@ -590,8 +601,10 @@ func chooseWindow(raw string) WindowOption {
 
 func (a *App) buildState(window WindowOption) APIState {
 	now := time.Now()
-	cutoff := now.Add(-time.Duration(window.Seconds) * time.Second).Unix()
-	samples := a.store.SnapshotSince(cutoff)
+	samples := a.store.SnapshotWindow(window.Seconds)
+	if len(samples) > 0 && samples[len(samples)-1].Timestamp < now.Unix()-window.Seconds {
+		samples = nil
+	}
 	clients := summarizeClients(samples, now, time.Duration(window.Seconds)*time.Second)
 
 	state := APIState{
@@ -606,6 +619,9 @@ func (a *App) buildState(window WindowOption) APIState {
 		KnownClients:   len(clients),
 		Clients:        clients,
 	}
+	if len(samples) > 0 {
+		state.SampledAt = samples[len(samples)-1].Timestamp
+	}
 	for _, c := range clients {
 		state.TotalDownload += c.DownloadBytes
 		state.TotalUpload += c.UploadBytes
@@ -619,6 +635,17 @@ func (a *App) buildState(window WindowOption) APIState {
 }
 
 func summarizeClients(samples []Sample, now time.Time, window time.Duration) []ClientSummary {
+	if len(samples) == 0 {
+		return nil
+	}
+	cutoff := samples[len(samples)-1].Timestamp - int64(window/time.Second)
+	before := make(map[string]peerPoint)
+	if samples[0].Timestamp < cutoff {
+		for _, peer := range samples[0].Peers {
+			before[peer.PublicKey] = peerPoint{ts: samples[0].Timestamp, peer: peer}
+		}
+		samples = samples[1:]
+	}
 	byKey := map[string][]peerPoint{}
 	var latestSampleAt int64
 	for _, sample := range samples {
@@ -643,6 +670,19 @@ func summarizeClients(samples []Sample, now time.Time, window time.Duration) []C
 		last := points[len(points)-1]
 
 		var upDelta, downDelta uint64
+		start := first.ts
+		if prev, ok := before[publicKey]; ok && first.ts == samples[0].Timestamp && first.ts > cutoff {
+			// Prorate only the overlapping part. The extra reading must not
+			// affect online status, uptime, reconnects or current rates.
+			fraction := float64(first.ts-cutoff) / float64(first.ts-prev.ts)
+			if first.peer.RxBytes >= prev.peer.RxBytes {
+				upDelta = uint64(float64(first.peer.RxBytes-prev.peer.RxBytes)*fraction + 0.5)
+			}
+			if first.peer.TxBytes >= prev.peer.TxBytes {
+				downDelta = uint64(float64(first.peer.TxBytes-prev.peer.TxBytes)*fraction + 0.5)
+			}
+			start = cutoff
+		}
 		var onlineCount int
 		var reconnects int
 		var prevOnline bool
@@ -673,7 +713,7 @@ func summarizeClients(samples []Sample, now time.Time, window time.Duration) []C
 			havePrev = true
 		}
 
-		elapsed := float64(last.ts - first.ts)
+		elapsed := float64(last.ts - start)
 		if elapsed <= 0 {
 			elapsed = window.Seconds()
 		}
@@ -700,8 +740,9 @@ func summarizeClients(samples []Sample, now time.Time, window time.Duration) []C
 			LastHandshakeAgoSec: lastHandshakeAgo,
 			DownloadBytes:       downDelta,
 			UploadBytes:         upDelta,
-			DownloadBps:         float64(downDelta*8) / elapsed,
-			UploadBps:           float64(upDelta*8) / elapsed,
+			ObservedSeconds:     last.ts - start,
+			DownloadBps:         float64(downDelta) * 8 / elapsed,
+			UploadBps:           float64(upDelta) * 8 / elapsed,
 			CurrentDownBps:      currentDown,
 			CurrentUpBps:        currentUp,
 			UptimePercent:       100 * float64(onlineCount) / float64(len(points)),
@@ -711,8 +752,8 @@ func summarizeClients(samples []Sample, now time.Time, window time.Duration) []C
 	}
 
 	sort.Slice(clients, func(i, j int) bool {
-		totalI := clients[i].CurrentDownBps + clients[i].CurrentUpBps
-		totalJ := clients[j].CurrentDownBps + clients[j].CurrentUpBps
+		totalI := clients[i].DownloadBps + clients[i].UploadBps
+		totalJ := clients[j].DownloadBps + clients[j].UploadBps
 		if totalI == totalJ {
 			return clients[i].Name < clients[j].Name
 		}
@@ -737,7 +778,7 @@ func currentRates(points []peerPoint) (float64, float64) {
 		if last.peer.TxBytes >= prev.peer.TxBytes {
 			downDelta = last.peer.TxBytes - prev.peer.TxBytes
 		}
-		return float64(upDelta*8) / elapsed, float64(downDelta*8) / elapsed
+		return float64(upDelta) * 8 / elapsed, float64(downDelta) * 8 / elapsed
 	}
 	return 0, 0
 }
@@ -772,6 +813,7 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       --shadow: 0 12px 30px rgba(31, 42, 55, .08);
     }
     * { box-sizing: border-box; }
+    html { scrollbar-gutter: stable; }
     body {
       margin: 0;
       min-height: 100vh;
@@ -849,7 +891,19 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       margin-bottom: 14px;
     }
     .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; min-width: 920px; }
+    table {
+      width: 100%;
+      min-width: 1100px;
+      table-layout: fixed;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+    col.rate { width: 146px; }
+    col.with-bar { width: 246px; }
+    col.traffic { width: 174px; }
+    col.uptime { width: 92px; }
+    col.reconnects { width: 122px; }
+    col.handshake { width: 120px; }
     th, td { padding: 11px 14px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
     th {
       color: var(--muted);
@@ -860,21 +914,38 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       letter-spacing: .04em;
     }
     td.num, th.num { text-align: right; }
+    th button {
+      padding: 0;
+      border: 0;
+      background: none;
+      color: inherit;
+      font: inherit;
+      text-transform: inherit;
+      letter-spacing: inherit;
+      cursor: pointer;
+    }
+    th button::after { content: "↕"; display: inline-block; width: 16px; }
+    th[aria-sort], th button:hover { color: var(--accent); }
+    th[aria-sort="ascending"] button::after { content: "▲"; }
+    th[aria-sort="descending"] button::after { content: "▼"; }
     tr:last-child td { border-bottom: 0; }
-    .client { display: flex; align-items: center; gap: 9px; min-width: 220px; }
+    .client { display: flex; align-items: center; gap: 9px; white-space: normal; overflow-wrap: anywhere; }
+    .client > div { min-width: 0; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); flex: 0 0 auto; }
     .dot.on { background: var(--good); box-shadow: 0 0 0 4px rgba(22,130,85,.12); }
     .name { font-weight: 720; }
     .addr, .mono { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .average { position: relative; }
     .bar {
+      position: absolute;
+      left: 14px;
+      top: 50%;
+      transform: translateY(-50%);
       height: 7px;
-      width: 110px;
+      width: 100px;
       background: #e3e9ee;
       border-radius: 999px;
       overflow: hidden;
-      display: inline-block;
-      vertical-align: middle;
-      margin-right: 8px;
     }
     .bar span { display: block; height: 100%; background: var(--accent); width: 0; }
     .pill {
@@ -941,14 +1012,21 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       </div>
       <div class="table-wrap">
         <table>
+          <colgroup>
+            <col>
+            <col class="rate">
+            <col class="with-bar">
+            <col class="traffic">
+            <col class="uptime">
+            <col class="reconnects">
+            <col class="handshake">
+          </colgroup>
           <thead>
             <tr>
               <th>Клиент</th>
-              <th>Endpoint</th>
-              <th class="num">Сейчас down</th>
-              <th class="num">Сейчас up</th>
-              <th class="num">Down за окно</th>
-              <th class="num">Up за окно</th>
+              <th class="num"><button data-sort="current" title="Сортировать по сумме ↓ и ↑">Сейчас</button></th>
+              <th class="num" aria-sort="descending"><button data-sort="average" title="Сортировать по сумме ↓ и ↑">Средняя</button></th>
+              <th class="num"><button data-sort="traffic" title="Сортировать по сумме ↓ и ↑">Трафик за окно</button></th>
               <th class="num">Аптайм</th>
               <th class="num">Переподкл.</th>
               <th>Handshake</th>
@@ -971,7 +1049,7 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
     }
     function fmtBytes(bytes) {
       if (!bytes) return "0 B";
-      const units = ["B", "KB", "MB", "GB", "TB"];
+      const units = ["B", "KiB", "MiB", "GiB", "TiB"];
       let n = bytes, i = 0;
       while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
       return (n >= 10 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
@@ -1001,40 +1079,62 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       }
     }
 
+    const totals = {
+      current: c => c.current_down_bps + c.current_up_bps,
+      average: c => c.download_bps + c.upload_bps,
+      traffic: c => c.download_bytes + c.upload_bytes
+    };
+    let sortBy = "average", descending = true, latestClients = [];
+    for (const button of document.querySelectorAll("button[data-sort]")) {
+      button.onclick = () => {
+        descending = sortBy !== button.dataset.sort || !descending;
+        sortBy = button.dataset.sort;
+        document.querySelector("th[aria-sort]").removeAttribute("aria-sort");
+        button.parentElement.setAttribute("aria-sort", descending ? "descending" : "ascending");
+        renderClients(latestClients);
+      };
+    }
+
     function renderClients(clients) {
-      const maxRate = Math.max(1, ...clients.map(c => c.current_down_bps + c.current_up_bps));
+      latestClients = clients;
+      const total = totals[sortBy];
+      const sorted = clients.slice().sort((a, b) =>
+        (descending ? total(b) - total(a) : total(a) - total(b)) || a.name.localeCompare(b.name));
+      const maxRate = Math.max(...clients.map(c => c.download_bps + c.upload_bps)) || 1;
       const body = document.getElementById("clients");
       body.innerHTML = "";
-      for (const c of clients) {
+      for (const c of sorted) {
         const tr = document.createElement("tr");
-        const share = Math.min(100, 100 * (c.current_down_bps + c.current_up_bps) / maxRate);
+        const share = 100 * (c.download_bps + c.upload_bps) / maxRate;
         tr.innerHTML =
           '<td><div class="client"><span class="dot ' + (c.online ? "on" : "") + '"></span><div>' +
-          '<div class="name"></div><div class="addr"></div></div></div></td>' +
-          '<td class="mono"></td>' +
-          '<td class="num"><span class="bar"><span style="width:' + share + '%"></span></span>' + fmtBits(c.current_down_bps) + '</td>' +
-          '<td class="num">' + fmtBits(c.current_up_bps) + '</td>' +
-          '<td class="num">' + fmtBytes(c.download_bytes) + '</td>' +
-          '<td class="num">' + fmtBytes(c.upload_bytes) + '</td>' +
+          '<div class="name"></div><div class="mono"></div><div class="addr"></div></div></div></td>' +
+          '<td class="num">↓ ' + fmtBits(c.current_down_bps) + '<br>↑ ' + fmtBits(c.current_up_bps) + '</td>' +
+          '<td class="num average"><span class="bar" title="Средняя ↓ + ↑ относительно лидера за окно"><span style="width:' + share + '%"></span></span>↓ ' + fmtBits(c.download_bps) + '<br>↑ ' + fmtBits(c.upload_bps) + '</td>' +
+          '<td class="num">↓ ' + fmtBytes(c.download_bytes) + '<br>↑ ' + fmtBytes(c.upload_bytes) + '</td>' +
           '<td class="num"><span class="pill">' + c.uptime_percent.toFixed(0) + '%</span></td>' +
           '<td class="num">' + c.reconnects + '</td>' +
           '<td>' + fmtAgo(c.last_handshake_ago_sec) + '</td>';
         tr.querySelector(".name").textContent = c.name || c.public_key_short;
         tr.querySelector(".addr").textContent = (c.allowed_ip || "-") + " / " + c.public_key_short;
-        tr.children[1].textContent = c.endpoint || "-";
+        tr.querySelector(".mono").textContent = c.endpoint || "-";
+        tr.querySelector(".average").title = "Период наблюдения: " + c.observed_seconds + " с";
         body.appendChild(tr);
       }
       if (clients.length === 0) {
         const tr = document.createElement("tr");
-        tr.innerHTML = '<td colspan="9" class="hint">Нет данных за выбранное окно</td>';
+        tr.innerHTML = '<td colspan="7" class="hint">Нет данных за выбранное окно</td>';
         body.appendChild(tr);
       }
     }
 
+    let requestId = 0;
     async function load() {
+      const id = ++requestId;
       const res = await fetch("/api/state?window=" + encodeURIComponent(currentWindow), {cache: "no-store"});
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      if (id !== requestId) return;
       renderTabs(data.windows || []);
       text("title", data.title);
       text("meta", data.interface + " / " + data.known_clients + " known / stale after " + data.stale_after);
@@ -1046,7 +1146,7 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
       text("upTotal", fmtBytes(data.total_upload_bytes) + " за окно");
       text("windowName", data.window);
       text("sampleInfo", "sample " + data.sample_interval);
-      text("updated", new Date(data.generated_at * 1000).toLocaleTimeString());
+      text("updated", data.sampled_at ? new Date(data.sampled_at * 1000).toLocaleTimeString() : "—");
       const err = document.getElementById("error");
       if (data.last_error) {
         err.style.display = "block";

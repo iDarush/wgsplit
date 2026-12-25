@@ -12,10 +12,20 @@ serves a basic-auth protected web UI with these windows:
 - 24 hours
 - 48 hours
 
-For every client peer it shows current upload/download rate, transferred bytes
-inside the selected window, online uptime, last handshake age, endpoint, and
+For every client peer it shows current and average upload/download rates,
+transferred bytes inside the selected window, online uptime, last handshake age, endpoint, and
 reconnect-like events. A reconnect event is counted when a peer returns from
 offline to online or when its endpoint changes while online.
+
+Windows end at the latest sample. When the start falls between readings,
+traffic in that interval is prorated to the nearest byte assuming uniform flow.
+Two extra sampling intervals are retained to cover this boundary.
+Current rates use the last interval. Average rates use the sum of nonnegative
+counter changes in bits divided by the time between the peer's first and last
+samples in the window. Hover over an average to see the observed duration.
+Rows default to descending combined average speed. Click the current speed,
+average speed or traffic header to sort by download plus upload. Click again
+to reverse the order. Bars always show combined average speed relative to the busiest peer.
 
 ## Build
 
