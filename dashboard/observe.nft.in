@@ -1,0 +1,17 @@
+table ip splitvpn_observe {
+ set ru_up { type ipv4_addr; flags dynamic,timeout; timeout 10m; size 4096; }
+ set ru_down { type ipv4_addr; flags dynamic,timeout; timeout 10m; size 4096; }
+ set fi_up { type ipv4_addr; flags dynamic,timeout; timeout 10m; size 4096; }
+ set fi_down { type ipv4_addr; flags dynamic,timeout; timeout 10m; size 4096; }
+ set fi_to_ru { type ipv4_addr . ipv4_addr; flags dynamic,timeout; timeout 2m; size 2048; }
+ set ru_to_fi { type ipv4_addr . ipv4_addr; flags dynamic,timeout; timeout 2m; size 2048; }
+ chain observe {
+  type filter hook forward priority 10; policy accept;
+  iifname "@CLIENT@" oifname "@WAN@" update @ru_up { ip saddr counter }
+  iifname "@WAN@" oifname "@CLIENT@" update @ru_down { ip daddr counter }
+  iifname "@CLIENT@" oifname "@TUN@" update @fi_up { ip saddr counter }
+  iifname "@TUN@" oifname "@CLIENT@" update @fi_down { ip daddr counter }
+  iifname "@CLIENT@" ct direction original ct state established oifname "@WAN@" ct reply ip daddr @TUN_IP@ update @fi_to_ru { ip saddr . ip daddr counter }
+  iifname "@CLIENT@" ct direction original ct state established oifname "@TUN@" ct reply ip daddr @WAN_IP@ update @ru_to_fi { ip saddr . ip daddr counter }
+ }
+}

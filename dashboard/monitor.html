@@ -1,0 +1,193 @@
+<style>
+#mon{margin:18px 0;font-variant-numeric:tabular-nums}
+#mon nav,.mrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+#mon button,#mon input,#mon select{font:inherit;color:inherit;background:white;border:1px solid var(--line);border-radius:8px;padding:8px 11px;max-width:100%}
+#mon button,tr[tabindex]{cursor:pointer}
+#mon button:hover,#mon button[aria-pressed=true]{color:white;background:#185eaa;border-color:#185eaa}
+#mon nav{border-bottom:1px solid var(--line);padding-bottom:12px}
+#mark{margin-left:auto;color:var(--bad)!important;background:#fff!important}
+.mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));gap:12px}
+.mcard,#stats>div{padding:14px 16px;background:white;border:1px solid var(--line);border-radius:12px;min-width:0}
+#stats{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));margin-bottom:14px}
+#stats strong{display:block;font-size:21px;margin:4px 0}
+#mon small,#mon .muted{color:var(--muted);font-size:12px}
+#mon canvas{width:100%;height:166px;display:block;touch-action:pan-y}
+#mon .legend{display:flex;flex-wrap:wrap;gap:4px 16px;min-height:24px;font-size:13px}
+#mon .event{display:grid;grid-template-columns:minmax(145px,1fr) 2fr 2fr;gap:10px;border:0;border-bottom:1px solid var(--line);width:100%;text-align:left;overflow-wrap:anywhere}
+#mon .l2,#merr{color:var(--bad)}#mon .l1{color:#995503}
+#mon [hidden],body:not(.clients) #tabs,body:not(.clients) #status,body:not(.clients) #status+.panel{display:none}
+#events{margin-top:14px}#mnote{margin-bottom:10px;overflow-wrap:anywhere}
+@media(max-width:650px){#mon .event{grid-template-columns:1fr;gap:2px}#mark{margin-left:0}}
+</style>
+<div id="mon">
+<nav id="mnav"><button id="mark">＋ Отметить лаг</button><button id="alerts">Уведомления</button></nav>
+<div class="mrow">
+<label>Графики и события <select id="span">
+<option value="300">5 минут</option><option value="900" selected>15 минут</option><option value="3600">1 час</option><option value="21600">6 часов</option><option value="86400">Сутки</option><option value="172800">48 часов</option><option value="604800">Неделя</option><option value="1209600">14 дней</option><option value="2592000">30 дней</option><option value="7776000">90 дней</option><option value="0">Свой период</option></select></label>
+<form id="dates" hidden><input aria-label="Начало" type="datetime-local" id="start" required> — <input aria-label="Конец" type="datetime-local" id="end" required> <button>Показать</button></form>
+<select id="who" hidden aria-label="Клиент"></select><select id="path" hidden aria-label="Контрольный маршрут"></select>
+<small id="mclock"></small></div>
+<div role="alert" id="merr"></div><div id="banner" role="status"></div>
+<div id="stats"></div><div id="mnote" class="muted"></div>
+<div id="plots" class="mgrid"></div><div id="events"></div>
+</div>
+<script>
+const monitorUI=(()=>{
+ const $=id=>document.getElementById(id), el=(tag,txt,cls)=>{let n=document.createElement(tag);n.textContent=txt||'';if(cls)n.className=cls;return n};
+ const names=['Обзор','Клиенты','Каналы','QoS','Маршрутизация','Инциденты'], paths={'ru.tunnel':'RU → FI · wg0','ru.public':'RU → FI · интернет','ru.internet':'RU → интернет','fi.internet':'FI → интернет','fi.tunnel':'FI → RU · wg0'};
+ for(let s of ['ru','fi'])for(let n of [64,512,1200,1252,1350,1392])paths[s+'.udp'+n]=s.toUpperCase()+' · UDP '+n+' Б';
+ for(let [k,l] of Object.entries(paths))$('path').add(new Option(l,k));
+ let totalsNotes=[],page=0,state={},v={},live={},rev=0,controller,charts=[],cursor=null,fixed,notify=false,seen=0,cache='',lastFetch=0,busy=false;
+ const dt=t=>new Date(t*1000),stamp=t=>dt(t).toLocaleString('ru-RU'),local=t=>new Date(t*1000-dt(t).getTimezoneOffset()*60000).toISOString().slice(0,16);
+ const fmt=x=>x==null?'—':Number(x.toFixed(2)).toLocaleString('ru-RU');
+ const buttons=names.map((name,i)=>{let b=el('button',name);b.onclick=()=>select(i);$('mnav').insertBefore(b,$('mark'));return b});
+ function select(i){
+   page=i;buttons.forEach((b,j)=>b.setAttribute('aria-pressed',j===i));
+   document.body.classList.toggle('clients',i===1);
+   $('who').hidden=i!==1&&i!==4;$('path').hidden=i!==2;
+   cursor=null;cache='';refresh();
+ }
+ function range(a,b){fixed=[a,b];$('span').value='0';$('dates').hidden=false;$('start').value=local(a);$('end').value=local(b)}
+ $('span').onchange=()=>{fixed=null;$('dates').hidden=!!+$('span').value;if(!$('dates').hidden){let t=Math.floor(Date.now()/60000)*60;range(t-3600,t)}refresh()};
+ $('dates').onsubmit=e=>{e.preventDefault();fixed=['start','end'].map(k=>Date.parse($(k).value)/1000);cache='';refresh()};
+ $('path').onchange=$('who').onchange=()=>{cache='';refresh()};
+ async function get(url,opts){let r=await fetch('/api/'+url,opts);if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+ $('mark').onclick=async()=>{let note=prompt('Что произошло?','Лаг');if(note===null)return;
+ try{await get('events',{method:'POST',headers:{'X-SplitVPN':'mark','Content-Type':'application/json'},body:JSON.stringify({Note:note})});$('banner').textContent='Отметка сохранена';refresh()}catch(e){$('merr').textContent=e.message}};
+ $('alerts').onclick=async()=>{notify=!notify;if(notify&&window.Notification&&isSecureContext)await Notification.requestPermission();
+ $('alerts').textContent=!notify?'Уведомления':window.Notification?.permission==='granted'?'Уведомления вкл.':'Вкладка · вкл.';if(!notify)document.title=state.title||'SplitVPN'};
+ function describe(){
+ let ip=$('who').value, peer='peer.'+ip+'.', p='ping.'+(page===1?'client.'+ip:$('path').value)+'.',cards=[],list=[],note='';
+ const card=(title,k,unit='',detail='')=>cards.push([title,typeof k==='string'?fmt(v[k])+(v[k]==null?'':' '+unit):k.text,detail]);
+ const graph=(title,unit,keys,mode=1)=>list.push({title,unit,keys:Object.entries(keys),mode});
+ const rates=(k,t)=>graph(t,'Мбит/с',{Вход:k+'.rx',Выход:k+'.tx'});
+ const latency=()=>{graph('Задержка','мс',{RTT:p+'rtt',Средняя:p+'avg',p95:p+'p95',p99:p+'p99',Максимум:p+'max'});graph('Джиттер','мс',{Разброс:p+'jitter'});graph('Без ответа за 60 с','%',{Таймауты:p+'loss'});graph('Сбой','с / шт.',{Длительность:p+'outage',Подряд:p+'run'})};
+ if(page===0||page===5){
+ card('Клиенты',{text:state.online_clients+' / '+state.known_clients},'','онлайн сейчас');
+ card('Загрузка RU','ru.load','%','по более занятому направлению');
+ card('RU → FI · wg0','ping.ru.tunnel.rtt','мс','ICMP');
+ card('UDP · 64 Б','ping.ru.udp64.loss','%','без ответа за 60 с');
+ card('Очередь CAKE','ru.cake.peak','мс','пиковая задержка');
+ card('Агент FI',{text:v.agent===1?'На связи':v.agent===0?'Нет связи':'—'});
+ rates('ru.wan','Внешний канал RU');
+ graph('Задержка','мс',{'wg0':'ping.ru.tunnel.rtt','Публичный FI':'ping.ru.public.rtt','RU · интернет':'ping.ru.internet.rtt','FI · интернет':'ping.fi.internet.rtt'});
+ graph('Без ответа за 60 с','%',{'ICMP wg0':'ping.ru.tunnel.loss','UDP 64':'ping.ru.udp64.loss','UDP 1350':'ping.ru.udp1350.loss'});
+ graph('Очередь и джиттер','мс',{CAKE:'ru.cake.peak',UDP:'ping.ru.udp64.jitter'},2);
+ if(page===0){
+ for(let side of ['ru','fi']){
+ let s=side.toUpperCase();graph(s+' · ресурсы','%',{CPU:side+'.cpu',Steal:side+'.steal',RAM:side+'.ram',Conntrack:side+'.ct'});
+ graph(s+' · ошибки ядра и WAN','шт.',{UDP:side+'.udp_errors',RX:side+'.wan.rxerr',TX:side+'.wan.txerr','RX drop':side+'.wan.rxdrop','TX drop':side+'.wan.txdrop'},3)
+ }}
+ }else if(page===1||page===4){
+ let info=live.peers?.[ip];card('TCP',peer+'tcp');card('UDP',peer+'udp');card('Расхождения NAT',peer+'switch','пак.','за последний замер');
+ if(page===1){
+ card('ICMP',v[p+'status']===1?p+'rtt':{text:v[p+'status']===0?'Нет ответа':'—'},'мс');
+ note='Топ адресов за последний замер · '+((info?.Top||[]).map(d=>d.IP+' ('+fmtBytes(d.Bytes)+')').join(' · ')||'нет данных')+'. Выберите строку клиента в таблице ниже. Окно таблицы задаётся в шапке.';
+ graph('Скорость клиента','Мбит/с',{'↓':peer+'rx','↑':peer+'tx'});graph('Соединения','шт.',{TCP:peer+'tcp',UDP:peer+'udp'});latency()
+ }else{
+ card('Счётчики',{text:v['routes.active']?'Работают':'Недоступны'});card('Conntrack',{text:v['routes.conntrack']?'Доступен':'Нет данных'});
+ note='Расхождение означает, что исходящий интерфейс не соответствует NAT установленного соединения. Считаем пакеты, а не число смен маршрута.';
+ graph('Расхождения NAT','пак.',{Все:'routes.switch',Клиент:peer+'switch'},3)
+ }
+ for(let s of ['ru','fi'])graph('Через '+s.toUpperCase(),'Мбит/с',{'↓':peer+s+'_down','↑':peer+s+'_up'})
+ }else if(page===2){
+ for(let [k,t] of Object.entries({rtt:'RTT',avg:'Средняя',p95:'p95',p99:'p99',max:'Максимум',jitter:'Джиттер',loss:'Без ответа'}))card(t,p+k,k==='loss'?'%':'мс',k==='rtt'?'последняя проба':'окно 60 с');
+ note='Игровой UDP · порты '+live.ports+'. Сравниваются объёмы на wg0. Разница на границе интервала сама по себе не доказывает потерю пакетов.';
+ latency();
+ for(let [s,t] of [['ru_to_fi','RU → FI'],['fi_to_ru','FI → RU']]){
+ graph(t+' · UDP-пробы','шт.',{Потери:s+'.lost',Дубли:s+'.duplicate',Перестановки:s+'.reorder'},3);
+ graph(t+' · принятые пробы','шт.',{Принято:s+'.received'},3);
+ let dir=s==='ru_to_fi'?'up':'down';graph(t+' · игровой UDP','пак.',{RU:'ru.game.'+dir,FI:'fi.game.'+dir},3)}
+ for(let [k,t] of [['ru.tunnel','RU · wg0'],['fi.tunnel','FI · wg0'],['ru.clients','RU · wg1'],['fi.wan','FI · WAN']]){
+ rates(k,t);graph(t+' · ошибки и сбросы','шт.',{RX:k+'.rxerr',TX:k+'.txerr','RX drop':k+'.rxdrop','TX drop':k+'.txdrop'},3)}
+ }else{
+ let c='ru.cake.';card('CAKE',{text:v[c+'active']?'Включён':'Нет данных / выкл.'});card('Лимит',c+'limit','Мбит/с');card('Очередь',c+'backlog','Б');card('Потоки',c+'flows');card('Сбросы',c+'loss','%');
+ graph('Задержка CAKE','мс',{Средняя:c+'avg',Пик:c+'peak'},2);graph('Сбросы','пак.',{CAKE:c+'drops'},3);graph('Очередь','Б',{Backlog:c+'backlog'},2);graph('Активные потоки','шт.',{Потоки:c+'flows'});rates('ru.clients','Клиентский wg1');graph('Доля сбросов','%',{CAKE:c+'loss'})
+ }
+ $('stats').replaceChildren(...cards.map(([t,x,d])=>{let b=el('div');b.append(el('small',t),el('strong',x),el('small',d));return b}));
+ $('mnote').textContent=note;return list
+ }
+
+ const colors=['#1168ba','#008268','#b45514','#8641b1','#c32e50'];
+ function draw(){
+ for(let {canvas,legend,series,a,b,unit,step,mode} of charts){
+ let w=canvas.clientWidth,h=166,dpr=devicePixelRatio||1;if(w<100)continue;
+ canvas.width=w*dpr;canvas.height=h*dpr;let c=canvas.getContext('2d');c.scale(dpr,dpr);
+ const x=t=>46+(w-52)*(t-a)/(b-a),peak=Math.max(.01,...series.flatMap(s=>s.points.map(r=>r[mode]))),y=n=>132-116*n/peak;
+ c.font='11px system-ui';c.fillStyle='#667481';c.strokeStyle='#e3e9ee';
+ for(let i=0;i<3;i++){let level=peak*i/2;c.fillText(fmt(level),0,y(level)+4,43);c.beginPath();c.moveTo(46,y(level));c.lineTo(w-6,y(level));c.stroke()}
+ const time=t=>b-a>86400?dt(t).toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'}):dt(t).toLocaleTimeString('ru-RU');
+ c.fillText(time(a),46,156);c.textAlign='right';c.fillText(time(b),w-6,156);c.textAlign='left';
+ legend.replaceChildren();
+ for(let [i,s] of series.entries()){
+ c.beginPath();c.strokeStyle=colors[i];c.lineWidth=1.7;let prev=0,total=0,val;
+ let gap=/^peer\./.test(s.key)?12:s.key.includes('.client.')||s.key.includes('udp1350')?6:/udp(512|1200|1252|1392)/.test(s.key)?62:1;
+ for(let r of s.points){
+ let t=r[0],n=r[mode];if(t-prev>Math.max(step,gap+step-1)){c.moveTo(x(t),y(n));c.lineTo(x(t)+1.5,y(n))}else c.lineTo(x(t),y(n));
+ prev=t;total+=r[3];if(cursor==null||cursor>=t&&cursor<t+step)val=n
+ }
+ c.stroke();let item=el('span',s.label+' '+fmt(val)+(mode===3&&s.points.length?' · Σ '+fmt(total):''));item.style.color=colors[i];legend.append(item)
+ }
+ if(cursor!=null){c.strokeStyle='#667481';c.lineWidth=1;c.beginPath();c.moveTo(x(cursor),12);c.lineTo(x(cursor),134);c.stroke();c.fillText(stamp(cursor),Math.min(x(cursor)+4,w-130),11)}
+ if(series.every(s=>!s.points.length))c.fillText('Нет замеров в этом периоде',54,72)
+ }}
+ function plot(list,data){
+ if(page===2){
+ const sum=k=>(data.series[k]||[]).reduce((a,r)=>a+r[3],0);
+ for(let [s,t] of [['ru_to_fi','RU → FI'],['fi_to_ru','FI → RU']]){
+ let n=sum(s+'.received'),lost=sum(s+'.lost');
+ $('mnote').append(el('div',t+' · за период принято '+n+', пропущено '+lost+' ('+(n+lost?fmt(100*lost/(n+lost))+'%':'—')+').'))
+ }}
+ totalsNotes=[...$('mnote').children];let root=$('plots');charts=list.map(({title,unit,keys,mode})=>{
+ let box=el('div','','mcard'),canvas=el('canvas'),legend=el('div','','legend');
+ box.append(el('b',title+' · '+unit),el('small','  / '+['','среднее','пик','сумма'][mode]+' за '+data.step+' с'),canvas,legend);
+ canvas.onpointermove=e=>{cursor=data.from+Math.max(0,Math.min(1,(e.offsetX-46)/(canvas.clientWidth-52)))*(data.to-data.from);draw()};
+ canvas.onpointerleave=()=>{cursor=null;draw()};
+ return {box,canvas,legend,unit,mode,series:keys.map(([label,key])=>({label,key,points:data.series[key]||[]})),a:data.from,b:data.to,step:data.step}
+ });
+ root.replaceChildren(...charts.map(x=>x.box));draw()
+ }
+ window.addEventListener('resize',draw);
+ function events(rows){
+ let root=$('events');root.replaceChildren(el('b','Инциденты и отметки · '+rows.length),el('small','  / выберите событие для просмотра графиков'));
+ for(let r of rows.slice(0,page===5?500:6)){
+ let b=el('button','','event l'+r.Level);
+ b.append(el('span',stamp(r.Start)),el('span',r.Kind==='manual'?'Отметка':r.Kind),el('span',r.Detail+(r.Level?' · пик '+fmt(r.Peak)+' · '+(r.End-r.Start+1)+' с':'')));
+ b.onclick=()=>{range(r.Start-300,Math.min(Math.floor(Date.now()/1000),r.End+300));select(5);$('mon').scrollIntoView()};root.append(b)
+ }}
+ async function refresh(){
+ if(!state.clients)return;
+ busy=true;let id=++rev;controller?.abort();controller=new AbortController();let opts={signal:controller.signal};
+ try{
+ let now=Math.floor(Date.now()/1000),[a,b]=fixed||[now-Number($('span').value),now];
+ if(!(a<b&&b<=now+60&&b-a<=(page===5?180:90)*86400))throw Error('Проверьте даты. Графики доступны за 90 дней, события за 180.');
+ let [l,rows,recent]=await Promise.all([get('health',opts),get('events?from='+a+'&to='+b,opts),get('events?from='+(now-20),opts)]);
+ if(id!==rev)return;
+ live=l;v=l.values;$('mclock').textContent='Сейчас · '+stamp(l.ts);
+ $('merr').textContent=l.error||(now-l.ts>8?'Данные устарели':'');
+ let alarm=recent.find(r=>r.Level&&r.End>=now-6);
+ $('banner').textContent=alarm?'⚠ '+alarm.Kind+' · пик '+fmt(alarm.Peak):'';
+ if(notify){document.title=(alarm?'⚠ ':'')+state.title;if(alarm&&alarm.ID>seen&&window.Notification?.permission==='granted')new Notification('SplitVPN',{body:alarm.Kind})}
+ if(alarm)seen=Math.max(seen,alarm.ID);
+ events(rows);let list=describe(),keys=[...new Set(list.flatMap(g=>g.keys.map(x=>x[1])))],sig=JSON.stringify([keys,fixed,b-a]);
+ if(sig===cache&&(fixed||now-lastFetch<Math.min(300,(b-a)/600))){if(page===2)$('mnote').append(...totalsNotes.map(n=>n.cloneNode(true)));return}
+ if(b-a>7776000){charts=[];$('plots').replaceChildren();cache='';return}
+ let data;
+ while(keys.length){
+ let part=await get('history?from='+a+'&to='+b+'&keys='+encodeURIComponent(keys.splice(0,16).join(',')),opts);
+ if(id!==rev)return;if(!data)data=part;else Object.assign(data.series,part.series)
+ }
+ plot(list,data);lastFetch=now;cache=sig
+ }catch(e){if(id===rev)$('merr').textContent='Мониторинг · '+e.message}finally{if(id===rev)busy=false}
+ }
+ function update(data){
+ let first=!state.clients;state=data;
+ let who=$('who'),old=who.value,items=data.clients.map(c=>[c.name||c.allowed_ip,c.allowed_ip?.split('/')[0]]).filter(x=>x[1]).sort();
+ let sig=JSON.stringify(items);if(sig!==who.dataset.items){who.replaceChildren(...items.map(([name,ip])=>new Option(name+' · '+ip,ip)));who.dataset.items=sig;if(items.some(x=>x[1]===old))who.value=old}
+ if(first)select(0);else if(!busy)refresh()
+ }
+ return {update,open:c=>{$('who').value=c.allowed_ip.split('/')[0];select(1);window.scrollTo(0,0)}}
+})();
+function openPeer(c){monitorUI.open(c)}
+function refreshMonitor(data){monitorUI.update(data)}
+</script>

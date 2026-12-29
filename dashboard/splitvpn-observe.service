@@ -1,0 +1,18 @@
+[Unit]
+Description=Passive SplitVPN forwarding counters
+After=network-online.target wg-quick@wg0.service wg-quick@wg1.service
+PartOf=wg-quick@wg1.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/splitvpn/monitor.env
+ExecStart=/opt/splitvpn-dashboard/observe.sh
+ExecStop=-/opt/splitvpn-dashboard/observe.sh stop
+RemainAfterExit=true
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target wg-quick@wg1.service

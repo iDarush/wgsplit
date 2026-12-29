@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +56,7 @@ type Sample struct {
 type Store struct {
 	mu      sync.RWMutex
 	samples []Sample
-	path    string
+	db      *sql.DB
 }
 
 type ClientSummary struct {
@@ -134,11 +136,14 @@ func main() {
 	defer cancel()
 
 	var lastErr atomicError
+	monitor := newMonitor(store, cfg)
+	go monitor.run()
 	go runSampler(ctx, cfg, store, &lastErr)
 	go runCompactor(ctx, cfg, store)
 
 	app := &App{cfg: cfg, store: store, lastErr: &lastErr}
 	mux := http.NewServeMux()
+	monitor.register(mux, app)
 	mux.HandleFunc("/", app.withAuth(app.index))
 	mux.HandleFunc("/api/state", app.withAuth(app.apiState))
 
@@ -146,6 +151,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      60 * time.Second,
 	}
 	log.Printf("splitvpn dashboard listening on %s", cfg.ListenAddr)
 	log.Fatal(srv.ListenAndServe())
@@ -281,62 +287,6 @@ func parseDuration(v string) (time.Duration, error) {
 	return time.ParseDuration(v)
 }
 
-func openStore(path string, retention time.Duration) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return nil, err
-	}
-	store := &Store{path: path}
-	cutoff := time.Now().Add(-retention).Unix()
-
-	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return store, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 16*1024*1024)
-	for scanner.Scan() {
-		var sample Sample
-		if err := json.Unmarshal(scanner.Bytes(), &sample); err != nil {
-			log.Printf("skip malformed sample: %v", err)
-			continue
-		}
-		if sample.Timestamp >= cutoff {
-			store.samples = append(store.samples, sample)
-		}
-	}
-	return store, scanner.Err()
-}
-
-func (s *Store) Append(sample Sample) error {
-	line, err := json.Marshal(sample)
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	file, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	if _, err := file.Write(append(line, '\n')); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	s.samples = append(s.samples, sample)
-	return nil
-}
-
 func (s *Store) SnapshotWindow(seconds int64) []Sample {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -367,22 +317,8 @@ func (s *Store) Compact(retention time.Duration) error {
 	})
 	s.samples = append([]Sample(nil), s.samples[idx:]...)
 
-	tmp := s.path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	enc := json.NewEncoder(file)
-	for _, sample := range s.samples {
-		if err := enc.Encode(sample); err != nil {
-			_ = file.Close()
-			return err
-		}
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	_, err := s.db.Exec("delete from samples where ts<?", cutoff)
+	return err
 }
 
 func runSampler(ctx context.Context, cfg Config, store *Store, lastErr *atomicError) {
@@ -578,7 +514,7 @@ func (a *App) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := indexTemplate.Execute(w, map[string]any{"Title": a.cfg.Title}); err != nil {
+	if err := indexTemplate.Execute(w, map[string]any{"Title": a.cfg.Title, "Monitor": template.HTML(monitorUI)}); err != nil {
 		log.Printf("render index failed: %v", err)
 	}
 }
@@ -790,6 +726,8 @@ func shortKey(key string) string {
 	return key[:6] + "..." + key[len(key)-6:]
 }
 
+//go:embed monitor.html
+var monitorUI string
 var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
 <html lang="ru">
 <head>
@@ -983,7 +921,8 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
   </header>
   <main class="wrap">
     <div class="error" id="error"></div>
-    <section class="status">
+    {{.Monitor}}
+    <section class="status" id="status">
       <div class="metric">
         <div class="label">Клиенты онлайн</div>
         <div class="value" id="online">-</div>
@@ -1117,6 +1056,9 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
           '<td>' + fmtAgo(c.last_handshake_ago_sec) + '</td>';
         tr.querySelector(".name").textContent = c.name || c.public_key_short;
         tr.querySelector(".addr").textContent = (c.allowed_ip || "-") + " / " + c.public_key_short;
+        tr.tabIndex=0;
+        tr.onclick=()=>openPeer(c);
+        tr.onkeydown=e=>{if(e.key==="Enter")openPeer(c)};
         tr.querySelector(".mono").textContent = c.endpoint || "-";
         tr.querySelector(".average").title = "Период наблюдения: " + c.observed_seconds + " с";
         body.appendChild(tr);
@@ -1155,6 +1097,7 @@ var indexTemplate = template.Must(template.New("index").Parse(`<!doctype html>
         err.style.display = "none";
       }
       renderClients(data.clients || []);
+      refreshMonitor(data);
     }
 
     async function loop() {
