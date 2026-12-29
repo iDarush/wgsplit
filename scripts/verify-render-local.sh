@@ -31,4 +31,12 @@ grep -q 'set force_fi_v4' "$TMP_DIR/splitvpn.nft"
 grep -q 'ipset=/ru/splitvpn_ru_domain_v4' "$TMP_DIR/splitvpn.conf"
 grep -q 'server=1.1.1.1' "$TMP_DIR/splitvpn.conf"
 
+if grep -q 'admin_pairs' "$TMP_DIR/splitvpn.nft"; then exit 1; fi
+cp "$BASE_DIR/examples/peer-access.nft" "$TMP_DIR/peer-access.nft"
+echo 'WG_IN_IF=wgtest' >> "$TMP_DIR/splitvpn.env"
+SPLITVPN_ENV="$TMP_DIR/splitvpn.env" "$BASE_DIR/scripts/render-configs.sh" >/dev/null
+grep -Fq 'iifname "wgtest" ip saddr . ip daddr @admin_pairs meta mark set 0 return' "$TMP_DIR/splitvpn.nft"
+grep -Fq 'iifname "wgtest" ip daddr . ip saddr @admin_pairs jump peer_access' "$TMP_DIR/splitvpn.nft"
+grep -Fq 'oifname "wgtest" ct direction reply ct state established' "$TMP_DIR/splitvpn.nft"
+
 echo "Render verification OK."

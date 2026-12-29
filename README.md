@@ -16,6 +16,7 @@ cannot poison answers used for routing decisions.
 
 - `splitvpn.env.example` - copy to `/etc/splitvpn/splitvpn.env` and edit.
 - `templates/splitvpn.nft.tmpl` - nftables template.
+- [Доступ между выбранными пирами и RustDesk](docs/peer-access.md)
 - `scripts/install.sh` - copies files to `/opt/splitvpn` and `/etc/splitvpn`.
 - `scripts/install-packages-ubuntu.sh` - installs Ubuntu package dependencies.
 - `scripts/ensure-wireguard-configs.sh` - creates missing `wg0.conf`/`wg1.conf` from env.

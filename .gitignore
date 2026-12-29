@@ -1,3 +1,5 @@
 /servers.local.json
+peer-access.nft
+!/examples/peer-access.nft
 /dashboard/splitvpn-dashboard
 /dashboard/splitvpn-dashboard.new

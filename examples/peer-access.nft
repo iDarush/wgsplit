@@ -1,0 +1,19 @@
+# Ordered pairs of WireGuard /32 addresses, initiator first.
+add set inet splitvpn admin_pairs { type ipv4_addr . ipv4_addr; }
+# Replace these documentation addresses with the peers' tunnel addresses.
+add element inet splitvpn admin_pairs { 192.0.2.10 . 192.0.2.20 }
+
+# Clear earlier iptables marks and use the main table in both directions.
+insert rule inet splitvpn prerouting_mark iifname "__WG_IN_IF__" ip saddr . ip daddr @admin_pairs meta mark set 0 return
+insert rule inet splitvpn prerouting_mark iifname "__WG_IN_IF__" ip daddr . ip saddr @admin_pairs meta mark set 0 return
+
+# SSH, SMB, RDP, WinRM (HTTP/HTTPS), RustDesk Direct IP.
+add chain inet splitvpn peer_access
+add rule inet splitvpn peer_access oifname "__WG_IN_IF__" ct direction original ct state { new, established } ip saddr . ip daddr @admin_pairs tcp dport { 22, 445, 3389, 5985, 5986, 21118 } counter accept
+add rule inet splitvpn peer_access oifname "__WG_IN_IF__" ct direction original ct state { new, established } ip saddr . ip daddr @admin_pairs udp dport 3389 counter accept
+add rule inet splitvpn peer_access oifname "__WG_IN_IF__" ct direction reply ct state established ip daddr . ip saddr @admin_pairs counter accept
+add rule inet splitvpn peer_access counter drop
+
+# Check the pair before the general established/related and internet rules.
+insert rule inet splitvpn forward_filter iifname "__WG_IN_IF__" ip saddr . ip daddr @admin_pairs jump peer_access
+insert rule inet splitvpn forward_filter iifname "__WG_IN_IF__" ip daddr . ip saddr @admin_pairs jump peer_access
